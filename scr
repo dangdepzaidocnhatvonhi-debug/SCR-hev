@@ -1973,12 +1973,72 @@ local function TriggerGuiButton(btn)
 end
 
 local getupval = (debug and debug.getupvalue) or getupvalue
+local phase2Latched = false
+local PHASE2_MIN_GAP = 0.2   -- tối thiểu giữa 2 lần click (giây)
+local PHASE2_LEAD = 0.015    -- click sớm bao nhiêu giây (có thể âm để click muộn hơn)
+local PHASE2_AIM = 0.5       -- nhắm vào đâu trong vùng xanh: 0 = mép trái, 0.5 = giữa, 1 = mép phải
+local PHASE2_TOL = 0.2       -- sai số cho phép quanh điểm nhắm (0.2 = 20% độ rộng vùng xanh)
+local PHASE2_DEBUG = false
+
+local cachedClickFn, lastClickLookup = nil, 0
+local function GetClickFn()
+	if cachedClickFn then
+		return cachedClickFn
+	end
+	if os.clock() - lastClickLookup < 0.5 then
+		return nil
+	end
+	lastClickLookup = os.clock()
+	if not (getconnections and getupval and MobileFishingBtn) then
+		return nil
+	end
+	pcall(function()
+		for _, conn in pairs(getconnections(MobileFishingBtn.MouseButton1Down)) do
+			local fn = conn.Function and getupval(conn.Function, 1)
+			if type(fn) == "function" then
+				cachedClickFn = fn
+				break
+			end
+		end
+	end)
+	return cachedClickFn
+end
+
+local function Phase2Click(fn)
+	if fn and pcall(fn, false) then
+		return
+	end
+	local clicked = false
+	if MobileFishingBtn and getconnections then
+		pcall(function()
+			for _, conn in pairs(getconnections(MobileFishingBtn.MouseButton1Down)) do
+				if conn.Function then
+					task.spawn(conn.Function)
+					clicked = true
+					break -- chỉ lấy connection đầu tiên
+				end
+			end
+		end)
+	end
+	if not clicked and MobileFishingBtn and firesignal then
+		clicked = pcall(firesignal, MobileFishingBtn.MouseButton1Down)
+	end
+	if not clicked then
+		pcall(function()
+			VirtualInputManager:SendMouseButtonEvent(0, 0, 0, true, game, 0)
+			task.delay(0.005, function()
+				VirtualInputManager:SendMouseButtonEvent(0, 0, 0, false, game, 0)
+			end)
+		end)
+	end
+end
 
 local function StepPhase2MiniGame()
 	if not BossFightBar or not BossFightBar.Visible then
 		if #phase2BarHistory > 0 then
 			table.clear(phase2BarHistory)
 		end
+		phase2Latched = false
 		return
 	end
 
@@ -1999,72 +2059,76 @@ local function StepPhase2MiniGame()
 		table.remove(phase2BarHistory, 1)
 	end
 
-	local hitDelay = (tonumber(Config.BossHitDelay) or 15) / 1000
-	if hitDelay < 0.005 then
-		hitDelay = 0.005
-	end
-
 	local handledViaUpval = false
-	local onClickFn = nil
+	local onClickFn = GetClickFn()
 
-	if getconnections and getupval and MobileFishingBtn then
-		pcall(function()
-			for _, conn in pairs(getconnections(MobileFishingBtn.MouseButton1Down)) do
-				local fn = conn.Function and getupval(conn.Function, 1)
-				if type(fn) == "function" then
-					onClickFn = fn
-					local u12 = getupval(fn, 1)
-					local u14 = getupval(fn, 2)
-					local u27 = getupval(fn, 3)
-					local u26 = getupval(fn, 4)
-					local u1 = getupval(fn, 5)
-					local u25 = getupval(fn, 6)
-					local u23 = getupval(fn, 7)
-					local u2 = getupval(fn, 8)
-					local u15 = getupval(fn, 9)
-					if
-						u12 == true
-						and type(u14) == "number"
-						and type(u27) == "number"
-						and type(u26) == "number"
-						and type(u1) == "number"
-						and type(u25) == "number"
-						and type(u23) == "number"
-						and type(u2) == "number"
-						and type(u15) == "number"
-					then
-						if math.abs(u2 - hbW) < 0.005 and math.abs(u15 - hbLeft) < 0.005 then
-							handledViaUpval = true
-							if (now - u14 >= hitDelay or u14 == 0) and now - lastPhase2HitTick >= hitDelay then
-								local v91 = (now - 0.025 - u27) % u26 * u1
-								if u25 < v91 then
-									v91 = u25 * 2 - v91
-								end
-								local v92 = u23 + v91
-								local v93 = u2 * 0.3
-								if v92 >= (u15 - v93 * 0.8) and v92 <= (u15 + u2 + v93 * 0.8) then
-									lastPhase2HitTick = now
-									fn(false)
-								end
-							end
+	if onClickFn and getupval then
+		local ok = pcall(function()
+			local fn = onClickFn
+			local u12, u14, u27 = getupval(fn, 1), getupval(fn, 2), getupval(fn, 3)
+			local u26, u1, u25 = getupval(fn, 4), getupval(fn, 5), getupval(fn, 6)
+			local u23, u2, u15 = getupval(fn, 7), getupval(fn, 8), getupval(fn, 9)
+			if
+				u12 == true
+				and type(u14) == "number" and type(u27) == "number"
+				and type(u26) == "number" and type(u1) == "number"
+				and type(u25) == "number" and type(u23) == "number"
+				and type(u2) == "number" and type(u15) == "number"
+				and u26 ~= 0 and u2 > 0
+			then
+				if math.abs(u2 - hbW) < 0.005 and math.abs(u15 - hbLeft) < 0.005 then
+					handledViaUpval = true
+
+					local function posAt(t)
+						local v = (t - 0.025 - u27) % u26 * u1
+						if u25 < v then
+							v = u25 * 2 - v
 						end
-						break
+						return u23 + v
+					end
+
+					local rel = (posAt(now + PHASE2_LEAD) - u15) / u2 -- 0..1 = trong vùng xanh
+
+					if rel < -0.05 or rel > 1.05 then
+						phase2Latched = false
+					elseif
+						not phase2Latched
+						and math.abs(rel - PHASE2_AIM) <= PHASE2_TOL
+						and now - lastPhase2HitTick >= PHASE2_MIN_GAP
+					then
+						phase2Latched = true
+						lastPhase2HitTick = now
+						if PHASE2_DEBUG then
+							print(string.format(
+								"[Phase2] click rel=%.2f (hien tai=%.2f)",
+								rel,
+								(posAt(now) - u15) / u2
+							))
+						end
+						fn(false)
 					end
 				end
 			end
 		end)
+		if not ok then
+			cachedClickFn = nil
+		end
 	end
 
 	if handledViaUpval then
 		return
 	end
 
-	if now - lastPhase2HitTick < hitDelay then
-		return
-	end
-
+	-- Dự phòng: đoán từ lịch sử thanh
 	local evalX = barCenter
-	local pad = hbW * 0.2
+	if #phase2BarHistory >= 2 then
+		local first = phase2BarHistory[1]
+		local last = phase2BarHistory[#phase2BarHistory]
+		local dt = last.t - first.t
+		if dt > 0 then
+			evalX = barCenter + ((last.x - first.x) / dt) * PHASE2_LEAD
+		end
+	end
 
 	local badBox = BossFightBar:FindFirstChild("HitboxBad")
 	if badBox and badBox.Visible then
@@ -2075,45 +2139,20 @@ local function StepPhase2MiniGame()
 		end
 	end
 
-	if evalX >= (hbLeft - pad) and evalX <= (hbLeft + hbW + pad) then
-		lastPhase2HitTick = now
-		local clicked = false
-		if onClickFn then
-			pcall(function()
-				onClickFn(false)
-				clicked = true
-			end)
-		end
-		if not clicked and MobileFishingBtn then
-			if getconnections then
-				pcall(function()
-					for _, conn in pairs(getconnections(MobileFishingBtn.MouseButton1Down)) do
-						if conn.Function then
-							task.spawn(conn.Function)
-							clicked = true
-						elseif conn.Fire then
-							conn:Fire()
-							clicked = true
-						end
-					end
-				end)
-			end
-			if not clicked and firesignal then
-				pcall(function()
-					firesignal(MobileFishingBtn.MouseButton1Down)
-					clicked = true
-				end)
-			end
-		end
-		if not clicked then
-			pcall(function()
-				VirtualInputManager:SendMouseButtonEvent(0, 0, 0, true, game, 0)
-				task.delay(0.005, function()
-					VirtualInputManager:SendMouseButtonEvent(0, 0, 0, false, game, 0)
-				end)
-			end)
-		end
+	local rel = (evalX - hbLeft) / hbW
+	if rel < -0.05 or rel > 1.05 then
+		phase2Latched = false
+		return
 	end
+	if phase2Latched or math.abs(rel - PHASE2_AIM) > PHASE2_TOL or now - lastPhase2HitTick < PHASE2_MIN_GAP then
+		return
+	end
+	phase2Latched = true
+	lastPhase2HitTick = now
+	if PHASE2_DEBUG then
+		print(string.format("[Phase2-fallback] click rel=%.2f", rel))
+	end
+	Phase2Click(onClickFn)
 end
 
 local function IsTrapNote(gui)
